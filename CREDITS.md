@@ -16,6 +16,8 @@ Community source revisions carried over from the pinned comparison include [list
 
 The later source fixes came from [wait masks](https://github.com/gamingwithhomie/larp/commit/7f6b7a3b8663a755f8c0c9585d35dfc10ca5ce2a), [stride-buffer lifetime](https://github.com/gamingwithhomie/larp/commit/a3eef66), [storage staging](https://github.com/gamingwithhomie/larp/commit/af51f8f), [indirect rendering](https://github.com/gamingwithhomie/larp/commit/037e2b7), [catalogue storage](https://github.com/gamingwithhomie/larp/commit/a4be7f8acc8820110f9c9c600f61937bacbe9eda), [GPU readback](https://github.com/gamingwithhomie/larp/commit/eb7ea1f9b3792e4d2d9c24589dc00cb60e95a2ec), and [cross-page shader accesses](https://github.com/gamingwithhomie/larp/commit/9150c78a553b7499f9f2f13399a0dca5af51291a). The private integration also included Pooldead's decal-shader change. Title-derived replacement shaders, raw shader machine-code routines, and reconstructed title runtime functions are outside this publication.
 
+The Build 6 source update includes [first-person settings by SheppardX](https://github.com/gamingwithhomie/larp/pull/86), [DSP convolution by Logard0](https://github.com/gamingwithhomie/larp/commit/7bf92cb8e53c67080661ec3c5776a9c96adac75a), and a descriptor-lock change adapted from [XSEmu](https://github.com/zortos293/XSEmu/commit/dd28d88c65940efd89bcf47e8da6dbf6165124ff). The source preview includes the FOV setting and angle calculations. Title-specific runtime hook installation remains private.
+
 ## Bundled third-party material
 
 - **AMD D3D12 Memory Allocator** retains its [MIT licence](crates/larp-gpu/d3d12ma/LICENSE.txt) and [upstream notices](crates/larp-gpu/d3d12ma/NOTICES.txt), which include Microsoft and AMD attribution.

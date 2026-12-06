@@ -47,6 +47,10 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The title camera mode, 0 off and 1 on.
+    FirstPerson,
+    /// First-person vertical field of view offset, in degrees.
+    FirstPersonFov,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -67,6 +71,8 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("stock"),
         }
     }
 
@@ -81,7 +87,9 @@ impl Target {
             | Target::Sharpening
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::FirstPerson
+            | Target::FirstPersonFov => false,
         }
     }
 }
@@ -313,6 +321,34 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "Use the game's first-person camera on foot and in vehicles. Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Vertical field of view offset for the supported first-person camera. Experimental, game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("stock", 0.0),
+            c("-5 deg", -5.0),
+            c("+5 deg", 5.0),
+            c("+10 deg", 10.0),
+            c("+15 deg", 15.0),
+            c("+20 deg", 20.0),
+            c("+25 deg", 25.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",

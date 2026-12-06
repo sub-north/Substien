@@ -34,6 +34,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod firstperson;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -1648,13 +1648,14 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
-    let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
-    let shared = shared.get_or_insert_with(Map::default);
+    let accessed = now();
+    let cache = shard(key);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = guard.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
-            touch(&found.used, now);
+            touch(&found.used, accessed);
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
         // Out of its map and its index, it ends.
@@ -1673,8 +1674,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         count(N::Gone);
         return Got::Gone;
     };
+    // Host resource creation can wait on placement. Other lookups in this
+    // shard do not need to wait for it.
+    drop(guard);
     match make_kept(view, key) {
         Ok(kept) => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now();
+            let shared = guard.get_or_insert_with(Map::default);
+            if let Some(found) = shared.get(&key).filter(|entry| !entry.met.load(Acquire)) {
+                touch(&found.used, now);
+                let taken = Taken::kept(found, Found::Fallback, false);
+                drop(guard);
+                return Got::Staged(taken);
+            }
             if let Some((start, end)) = kept.range {
                 let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
                 // A change told while it was made (after the stamp) that
@@ -1697,7 +1710,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 }
             }
             kept.used.store(now, Relaxed);
-            // (None is there: the map was found without one, under its lock.)
+            // Replace an entry invalidated while this view was made.
             if let Some(was) = shared.insert(key, kept.clone()) {
                 retire(Ended::Kept(was));
             }
