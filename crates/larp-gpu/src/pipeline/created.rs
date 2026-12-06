@@ -437,7 +437,14 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
 }
 
 pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+    super::blobs::dir().and_then(|dir| read_containers(dir).ok()).unwrap_or_default()
+}
+
+pub(super) fn read_containers(dir: &Path) -> io::Result<Vec<u8>> {
+    match std::fs::read(dir.join(SHADERS_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
@@ -615,6 +622,17 @@ pub(crate) fn list() -> Vec<Listed> {
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
 
+#[cfg(test)]
+pub(super) fn synthetic_compute_recipe(dir: &Path, container: &[u8]) -> io::Result<String> {
+    let shader = super::shader("compute", container);
+    let mut record = Record::new(false);
+    record.shader(&shader);
+    let body = record.body();
+    append(&dir.join(FILE), 0, TAG, [body.as_slice()].into_iter())?;
+    append(&dir.join(SHADERS_FILE), 0, SHADERS_TAG, [container].into_iter())?;
+    Ok(super::make::key_of(std::iter::once((shader.stage, shader.hash.as_str())), None))
+}
+
 /// The readable portion of one warmup catalogue.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WarmupCatalogue {
@@ -657,14 +675,18 @@ fn inspect_catalogue<T: Default>(
     Ok((data, state))
 }
 
-/// Read the pipeline and shader catalogues directly, without setting up
-/// the pipeline cache, starting its writer or querying the graphics host.
-pub fn inspect_warmup(dir: &Path) -> io::Result<WarmupCoverage> {
-    let (records, recipes) = inspect_catalogue(&dir.join(FILE), |mut reader| {
+pub(super) fn read_recipes(dir: &Path) -> io::Result<(Vec<Listed>, WarmupCatalogue)> {
+    inspect_catalogue(&dir.join(FILE), |mut reader| {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         Ok(parse(&bytes))
-    })?;
+    })
+}
+
+/// Read the pipeline and shader catalogues directly, without setting up
+/// the pipeline cache, starting its writer or querying the graphics host.
+pub fn inspect_warmup(dir: &Path) -> io::Result<WarmupCoverage> {
+    let (records, recipes) = read_recipes(dir)?;
     let (stored, shaders) = inspect_catalogue(&dir.join(SHADERS_FILE), read_shader_index)?;
     let mut coverage = WarmupCoverage {
         recipes,

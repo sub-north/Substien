@@ -137,7 +137,8 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let slot = if warming { super::retained::reserve(&self.key) } else { None };
+        let (mut made, passed) = super::blobs::unless_on_disk(warming && slot.is_none(), host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,6 +162,11 @@ impl Pending {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
+                if let Some(slot) = slot
+                    && let Some(pipeline) = made.take()
+                {
+                    made = slot.publish(&self.key, pipeline);
+                }
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
             }
@@ -170,7 +176,7 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
-        } else {
+        } else if made.is_some() {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
@@ -312,7 +318,7 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+pub(crate) fn ready(p: &Arc<Pending>, presented: bool) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -332,12 +338,91 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
             }
+            if presented && !p.computes() && p.made.get().is_none() {
+                wait_presented(p, frame);
+            }
         }
     }
     if p.made.get().is_none() && promote_missed_draws() {
         bump(p);
     }
     p.made.get()?.as_ref()
+}
+
+pub(crate) fn presented_wait_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIPELINE_WAIT_PRESENTED").is_some_and(|value| value == "1"))
+}
+
+// Extra wait shared by all recording threads, without compiling inline.
+const PRESENTED_WAIT_BUDGET: Duration = Duration::from_millis(8);
+// Ready, compile refused, or budget elapsed while compilation continued.
+static PRESENTED_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn wait_presented(p: &Arc<Pending>, frame: u64) {
+    static SPENT: Mutex<Option<(u64, Duration)>> = Mutex::new(None);
+    let allotted = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        reserve_presented(&mut spent, frame)
+    };
+    if allotted.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    bump(p);
+    until_made(p, allotted.saturating_sub(started.elapsed()));
+    let used = started.elapsed().min(allotted);
+    let outcome = match p.made.get() {
+        Some(Some(_)) => 0,
+        Some(None) => 1,
+        None => 2,
+    };
+    PRESENTED_WAITS[outcome].fetch_add(1, Ordering::Relaxed);
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((held_frame, reserved)) = spent.as_mut()
+        && *held_frame == frame
+    {
+        *reserved -= allotted - used;
+    }
+}
+
+fn reserve_presented(spent: &mut Option<(u64, Duration)>, frame: u64) -> Duration {
+    let (held_frame, used) = spent.get_or_insert((frame, Duration::ZERO));
+    if frame < *held_frame {
+        return Duration::ZERO;
+    }
+    if frame > *held_frame {
+        (*held_frame, *used) = (frame, Duration::ZERO);
+    }
+    let left = PRESENTED_WAIT_BUDGET - *used;
+    *used = PRESENTED_WAIT_BUDGET;
+    left
+}
+
+#[test]
+fn presented_wait_shares_a_frame_budget_and_ignores_late_recorders() {
+    let mut spent = None;
+    assert_eq!(reserve_presented(&mut spent, 4), PRESENTED_WAIT_BUDGET);
+    assert!(reserve_presented(&mut spent, 4).is_zero());
+    assert!(reserve_presented(&mut spent, 3).is_zero());
+    assert_eq!(reserve_presented(&mut spent, 5), PRESENTED_WAIT_BUDGET);
+}
+
+#[test]
+fn presented_wait_finishes_at_the_deadline_or_on_publication() {
+    let pending = Arc::new(Pending::new(Vec::new(), None));
+    until_made(&pending, Duration::from_millis(1));
+    assert!(pending.made.get().is_none());
+    let worker = Arc::clone(&pending);
+    let thread = std::thread::spawn(move || {
+        let _ = worker.made.set(None);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    });
+    until_made(&pending, Duration::from_secs(2));
+    thread.join().unwrap();
+    assert!(matches!(pending.made.get(), Some(None)));
 }
 
 /// Opt-in because changing compile order can move a stall to a later draw.
@@ -786,7 +871,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -978,6 +1063,7 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            super::retained::sweep();
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1156,6 +1242,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
+    if priority == REQUESTED && super::retained::enabled() && adopt_warm(p) {
+        return;
+    }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
@@ -1169,6 +1258,25 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         AVAILABLE.notify_one();
     }
+}
+
+fn adopt_warm(p: &Pending) -> bool {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() {
+        return true;
+    }
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    let Some(host) = super::retained::take(&p.key) else { return false };
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+    let _ = p.made.set(Some(host));
+    drop(queue);
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+    true
 }
 
 fn next() -> Arc<Pending> {
@@ -1260,9 +1368,14 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            retained_graphics_reused = super::retained::HITS.load(Ordering::Relaxed),
+            retained_graphics_evicted = super::retained::EVICTED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
+            presented_wait_ready = PRESENTED_WAITS[0].load(Ordering::Relaxed),
+            presented_wait_refused = PRESENTED_WAITS[1].load(Ordering::Relaxed),
+            presented_wait_timeout = PRESENTED_WAITS[2].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),

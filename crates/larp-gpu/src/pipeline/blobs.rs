@@ -635,6 +635,8 @@ enum Job {
     Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// Acknowledges every write sent before it, without saving the catalogues.
+    Flush(Sender<()>),
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs.
@@ -661,6 +663,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        COUNTS.write_failed.fetch_add(1, Relaxed);
     }
 }
 
@@ -694,6 +697,9 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::Flush(done) => {
+                        let _ = done.send(());
                     }
                 }
             }
@@ -764,6 +770,40 @@ pub(crate) fn save_soon() {
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+pub(super) fn warm_scope() -> anyhow::Result<()> {
+    let dir = store()
+        .and_then(|store| store.entries.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("no persistent adapter/driver scope for D3D12 pipeline blobs"))?;
+    tracing::info!(folder = %dir.display(), "pipeline warmup: target driver scope");
+    Ok(())
+}
+
+pub(super) fn flush_warm() -> anyhow::Result<()> {
+    let (send_done, done) = channel();
+    anyhow::ensure!(send(Job::Flush(send_done)), "could not reach the pipeline cache writer");
+    done.recv_timeout(Duration::from_secs(60))
+        .map_err(|error| anyhow::anyhow!("pipeline cache writer did not finish draining: {error}"))?;
+    Ok(())
+}
+
+pub(super) struct WarmCounts {
+    pub(super) loaded: u64,
+    pub(super) compiled: u64,
+    pub(super) written: u64,
+    pub(super) write_failed: u64,
+    pub(super) blob_failed: u64,
+}
+
+pub(super) fn warm_counts() -> WarmCounts {
+    WarmCounts {
+        loaded: LOADED.load(Relaxed),
+        compiled: MADE.load(Relaxed),
+        written: COUNTS.written.load(Relaxed),
+        write_failed: COUNTS.write_failed.load(Relaxed),
+        blob_failed: COUNTS.blob_failed.load(Relaxed),
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

@@ -702,11 +702,12 @@ fn log_memory() {
     let kept = crate::pipeline::kept();
     tracing::debug!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \
-         {:.0} MB",
+         {:.0} MB ({} graphics DXIL reloads)",
         kept[0],
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
+        crate::pipeline::dxil_reloads(),
     );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \

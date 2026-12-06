@@ -2715,6 +2715,11 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    fn targets_presented_plane(&self) -> bool {
+        crate::pipeline::presented_wait_enabled()
+            && self.targets.iter().any(|&target| crate::resource::was_presented(target as This))
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -2726,7 +2731,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::draw_pipeline(self.pipeline as This, self.targets_presented_plane()) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -6098,7 +6103,7 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        crate::pipeline::draw_pipeline(self.pipeline as This, self.targets_presented_plane()).is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -6283,7 +6288,8 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let presented = matches!(kind, DRAW | INDEXED | MESH) && self.targets_presented_plane();
+        let Some(p) = crate::pipeline::draw_pipeline(self.pipeline as This, presented) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

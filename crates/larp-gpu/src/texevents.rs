@@ -959,6 +959,28 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+/// Time spent on optional preparation by the texture worker during a
+/// frame. The submission drain still processes every pending upload in
+/// event order, even when the worker has spent its budget.
+struct TexturePreparationBudget {
+    limit: std::time::Duration,
+    frame: u64,
+    spent: std::time::Duration,
+}
+
+impl TexturePreparationBudget {
+    fn allows(&mut self, frame: u64) -> bool {
+        if self.frame != frame {
+            self.frame = frame;
+            self.spent = std::time::Duration::ZERO;
+        }
+        self.spent < self.limit
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static PREPARATION_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
@@ -967,8 +989,34 @@ fn send_late(late: &Arc<Late>) {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
         let work = move || {
             crate::host::frame_thread();
+            let limit_ms = std::env::var("LARP_TEXTURE_UPLOAD_BUDGET_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|ms| (1..=50).contains(ms));
+            let Some(limit_ms) = limit_ms else {
+                for late in receive {
+                    read_late(&late, false);
+                }
+                return;
+            };
+            tracing::info!(limit_ms, "texture events: optional worker preparation budget");
+            let mut budget = TexturePreparationBudget {
+                limit: std::time::Duration::from_millis(limit_ms),
+                frame: crate::frame::current(),
+                spent: std::time::Duration::ZERO,
+            };
             for late in receive {
+                if !budget.allows(crate::frame::current()) {
+                    // The original Pending remains queued for the drain.
+                    #[cfg(feature = "diagnostics")]
+                    if matches!(*late.state(), Bytes::Waiting) {
+                        PREPARATION_DEFERRED.fetch_add(1, Relaxed);
+                    }
+                    continue;
+                }
+                let start = std::time::Instant::now();
                 read_late(&late, false);
+                budget.spent += start.elapsed();
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -1537,6 +1585,10 @@ pub(crate) fn picked(view: &View) {
 
 #[cfg(feature = "diagnostics")]
 fn waits_report(frames: f64) {
+    let limited = PREPARATION_DEFERRED.swap(0, Relaxed);
+    if limited > 0 {
+        tracing::debug!(limited, frames, "texture events: worker budget deferred optional preparations to the drain");
+    }
     let w = WAITS.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));
     let most = WAIT_MOST.swap(0, Relaxed);
     let picks = PICKS.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames);
@@ -4911,5 +4963,25 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod preparation_budget_tests {
+    use super::TexturePreparationBudget;
+    use std::time::Duration;
+
+    #[test]
+    fn exhausted_budget_resets_on_the_next_frame() {
+        let mut budget = TexturePreparationBudget {
+            limit: Duration::from_millis(10),
+            frame: 11,
+            spent: Duration::from_millis(9),
+        };
+        assert!(budget.allows(11));
+        budget.spent += Duration::from_millis(2);
+        assert!(!budget.allows(11));
+        assert!(budget.allows(12));
+        assert_eq!(budget.spent, Duration::ZERO);
     }
 }

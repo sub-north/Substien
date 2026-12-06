@@ -17,8 +17,18 @@ fn enabled() -> bool {
 }
 
 pub(super) fn previous() -> Option<&'static HashSet<String>> {
+    if enabled() { history() } else { None }
+}
+
+fn recording() -> bool {
+    static RECORD_USED: OnceLock<bool> = OnceLock::new();
+    enabled() || super::retained::enabled()
+        || *RECORD_USED.get_or_init(|| std::env::var_os("LARP_PIPELINE_RECORD_USED").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn history() -> Option<&'static HashSet<String>> {
     static PREVIOUS: OnceLock<HashSet<String>> = OnceLock::new();
-    let dir = super::blobs::dir().filter(|_| enabled())?;
+    let dir = super::blobs::dir().filter(|_| recording())?;
     let keys = PREVIOUS.get_or_init(|| {
         let keys = read(dir).unwrap_or_else(|error| {
             tracing::warn!(%error, "pipeline prebuild: previous use could not be read");
@@ -26,7 +36,7 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
         });
         tracing::info!(
             known = keys.len(),
-            "pipeline prebuild: prior-use filtering requested"
+            "pipelines: prior-use history loaded"
         );
         keys
     });
@@ -35,9 +45,9 @@ pub(super) fn previous() -> Option<&'static HashSet<String>> {
 }
 
 pub(super) fn note(key: &str) {
-    if enabled()
+    if recording()
         && super::blobs::dir().is_some()
-        && previous().is_none_or(|keys| !keys.contains(key))
+        && history().is_none_or(|keys| !keys.contains(key))
     {
         FRESH
             .lock()
@@ -47,11 +57,11 @@ pub(super) fn note(key: &str) {
 }
 
 pub(super) fn waiting() -> bool {
-    enabled() && !FRESH.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    recording() && !FRESH.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 pub(super) fn save() {
-    let Some(dir) = super::blobs::dir().filter(|_| enabled()) else {
+    let Some(dir) = super::blobs::dir().filter(|_| recording()) else {
         return;
     };
     let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
@@ -65,7 +75,8 @@ pub(super) fn save() {
     }
 }
 
-fn read(dir: &Path) -> io::Result<HashSet<String>> {
+/// Reads the persisted history without consulting the live recording and prebuild flags.
+pub(super) fn read(dir: &Path) -> io::Result<HashSet<String>> {
     let file = match fs::File::open(dir.join(FILE)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),

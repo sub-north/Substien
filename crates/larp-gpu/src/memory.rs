@@ -78,10 +78,6 @@ struct Memory {
     free: Vec<u32>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
-    /// Per host view heap (by address): the first slot of its run, the
-    /// hand-out whose view each slot shows (0: the null view), and
-    /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
@@ -118,7 +114,8 @@ impl Numbered {
     }
 }
 
-struct HeapRun {
+/// The descriptor run owned by a single host heap.
+pub(crate) struct HeapRun {
     base: u32,
     shown: Vec<u64>,
     handed: u64,
@@ -211,7 +208,6 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
-            heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
@@ -591,37 +587,39 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
-            }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
-                }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
+    let base = {
+        let mut heap_run = heap.memory_run.lock().unwrap_or_else(|e| e.into_inner());
+        if heap_run.is_none() {
+            // The heap owns this run until it is dropped.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            *heap_run = Some(HeapRun { base, shown: Vec::new(), handed: 0 });
         }
-        run.handed = handed;
-    }
-    let base = run.base;
+        let run = heap_run.as_mut()?;
+        let (handed, copies) = (m.handed, &m.copies);
+        if run.handed != handed {
+            // Slots of numbers handed out (or given back) since: the copy that
+            // has the number now, or the null view.
+            run.shown.resize(copies.len(), 0);
+            for (n, c) in copies.iter().enumerate() {
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
+                }
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                }
+                run.shown[n] = id;
+            }
+            run.handed = handed;
+        }
+        run.base
+    };
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
     // Each copy once per list, whichever list numbered it. The title records

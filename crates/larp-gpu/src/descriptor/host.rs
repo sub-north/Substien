@@ -36,6 +36,8 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+    /// Raw-memory directory descriptors reserved from this heap.
+    pub(crate) memory_run: Mutex<Option<crate::memory::HeapRun>>,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
@@ -484,6 +486,7 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
+            memory_run: Mutex::default(),
             made: Mutex::new(vec![0; count as usize]),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             kept_dynamic: sparse_retirement().then(|| {

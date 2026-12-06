@@ -586,9 +586,12 @@ impl HostPipeline {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
         // The variant's pixel stage where the pipeline has none.
-        let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
-            _ => None,
+        let (quad_stage, mut first_code) = match (quad, find("pixel"), mesh.or(find("vertex"))) {
+            (true, None, Some(first)) => {
+                let code = first.dxil(false)?;
+                (Some(super::quad_mask_stage(first, code.as_ref())?), Some(code))
+            }
+            _ => (None, None),
         };
         // Each stage, and whether it runs its program's quad mask variant.
         let stages = if let Some(cs) = compute {
@@ -610,8 +613,11 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        // These leases cover root signature creation, pipeline fallback
+        // attempts and every use of the pointers in blob names.
+        let mut codes = [None, None];
+        for (i, (held, &(shader, _, quad))) in codes.iter_mut().zip(&stages).enumerate() {
+            *held = if i == 0 && first_code.is_some() { first_code.take() } else { Some(shader.dxil(quad)?) };
         }
         let host = host()?;
 
@@ -755,15 +761,10 @@ impl HostPipeline {
                 return None;
             }
         };
-        let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
-        };
+        let bytes = |i: usize| codes.get(i).and_then(Option::as_ref).map(AsRef::as_ref);
+        let code = |i: usize| bytes(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| {
+            D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+        });
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -880,9 +881,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(bytes(0)?, bytes(1)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

@@ -76,7 +76,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the live bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -90,6 +90,11 @@ pub(crate) fn kept() -> [u64; 4] {
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
     ]
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dxil_reloads() -> u64 {
+    dxil::reloads()
 }
 
 /// The shared container for `bytes`.
@@ -120,6 +125,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
+    /// Present only for code a later graphics build can recover.
+    dxil: Option<dxil::Slot>,
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -137,7 +144,32 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+impl Translated {
+    fn keep_code(&mut self, regenerable: bool, count_retained: bool) {
+        if regenerable && !self.replaced && dxil::enabled() {
+            self.dxil = Some(dxil::Slot::new(std::mem::take(&mut self.host.dxil), &KEPT[3]));
+        } else if count_retained {
+            KEPT[3].fetch_add(self.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl Shader {
+    /// Keep the exact stage code alive while the caller uses D3D12 bytecode pointers.
+    fn dxil(&self, quad: bool) -> Option<dxil::Bytes<'_>> {
+        let translated = if quad { self.quad_translated()? } else { self.translated()? };
+        let Some(slot) = &translated.dxil else {
+            return Some(dxil::Bytes::Retained(&translated.host.dxil));
+        };
+        match slot.acquire(|digest| read_dxil(&self.container, quad, digest)) {
+            Ok(bytes) => Some(dxil::Bytes::Leased(bytes)),
+            Err(error) => {
+                tracing::warn!(hash = %self.hash, stage = self.stage, quad, %error, "shader: idle graphics DXIL could not be recovered");
+                None
+            }
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -186,7 +218,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -205,7 +237,8 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let graphics = matches!(self.stage, "vertex" | "pixel" | "mesh");
+                    t.keep_code(graphics, true);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -280,7 +313,7 @@ impl Shader {
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -291,6 +324,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        t.keep_code(true, false);
                         Some(t)
                     }
                     Err(e) => {
@@ -355,8 +389,8 @@ fn depth_first(container: &[u8]) -> bool {
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+fn quad_mask_stage(first: &Shader, code: &[u8]) -> Option<Arc<Shader>> {
+    let host = match larp_shader::emit::quad_mask_ps(code) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -366,6 +400,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
+        dxil: None,
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -399,6 +434,12 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    let (parsed, programs) = parse_translation_input(container)?;
+    let host = crate::shader_cache::host_shader(container, &parsed, &programs, quad_masked)?;
+    Ok(native_half(host, programs))
+}
+
+fn parse_translation_input(container: &[u8]) -> Result<(larp_shader::Container<'_>, Vec<larp_shader::NativeProgram>), String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,8 +448,20 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container, &c, &programs, quad_masked)?;
-    Ok(native_half(host, programs))
+    Ok((c, programs))
+}
+
+/// Try the ordinary translation cache first. If it answers with code
+/// different from the retained bindings, regenerate directly; the slot
+/// still checks the bytes before handing them to a pipeline.
+fn read_dxil(container: &[u8], quad: bool, digest: blake3::Hash) -> Result<Vec<u8>, String> {
+    let (parsed, programs) = parse_translation_input(container)?;
+    if let Ok(host) = crate::shader_cache::host_shader(container, &parsed, &programs, quad)
+        && blake3::hash(&host.dxil) == digest
+    {
+        return Ok(host.dxil);
+    }
+    larp_shader::emit::translate_parsed(&parsed, &programs, quad).map(|host| host.dxil).map_err(|e| e.to_string())
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -442,7 +495,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, dxil: None, used, stores, stores_by_address, stores_images, threads, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -556,11 +609,18 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    draw_pipeline(this, false)
+}
+
+/// Offers the presented-plane draw's extra wait after the regular wait policy.
+pub(crate) fn draw_pipeline<'a>(this: This, presented: bool) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(this).host, presented)
 }
+
+pub(crate) use make::presented_wait_enabled;
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
@@ -572,7 +632,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), false)
 }
 
 /// Host pipelines queued and not made yet.
@@ -892,9 +952,14 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+mod dxil;
 pub(crate) mod host;
 mod make;
+mod retained;
 mod used;
+mod warm;
+pub(crate) use retained::device_lost as note_device_lost;
+pub use warm::{WarmupReport, warm_used};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.

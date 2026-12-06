@@ -992,15 +992,25 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
+        let track_presented = crate::pipeline::presented_wait_enabled();
+        if track_presented {
+            crate::resource::mark_presented(resource);
+        }
         // The planes after the first, each by its first resource.
         let over: Vec<_> = (1..planes as usize)
             // SAFETY: the title passes `planes` plane descriptions; each
             // lists `count` resources.
             .filter_map(|i| unsafe {
                 let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
+                if plane.count == 0 || plane.resources.is_null() {
+                    return None;
+                }
+                let resource = *plane.resources;
+                let texture = crate::resource::host_copy(resource)?;
+                if track_presented {
+                    crate::resource::mark_presented(resource);
+                }
+                Some(texture)
             })
             .collect();
         let reflex = crate::reflex::present_begin();

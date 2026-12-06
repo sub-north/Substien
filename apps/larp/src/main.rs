@@ -120,6 +120,18 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Compile previously requested pipelines on the host GPU without running the title.
+    Warm {
+        /// Use only pipelines already recorded in this profile.
+        #[arg(long, required = true)]
+        used: bool,
+        /// The console model used by Run for this profile.
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
+        /// Card memory budget in MiB, as for Run.
+        #[arg(long, value_name = "MB")]
+        card_budget: Option<u64>,
+    },
     /// Inspect recorded pipeline warmup inputs without starting the GPU.
     WarmupCoverage {
         /// LARP cache root containing the pipelines directory.
@@ -146,11 +158,17 @@ fn main() -> Result<()> {
     for name in [
         "DATA_DIR", "CACHE_DIR", "RESOLUTION", "UPSCALER", "UPSCALER_SCALE",
         "FRAME_GENERATION", "DLSS_PATH", "BCPACK_TABLES", "D3D12_DRED", "SKIN_ORDER",
+        "PIPELINE_WAIT_PRESENTED", "TEXTURE_UPLOAD_BUDGET_MS", "KEEP_DRAWN_PIPELINES",
+        "PIPELINE_RECORD_USED",
     ] {
         if let Some(value) = std::env::var_os(format!("VICTORY_CNF_{name}")) {
             // SAFETY: this runs before tracing or worker threads start.
             unsafe { std::env::set_var(format!("LARP_{name}"), value) };
         }
+    }
+    if let Some(value) = std::env::var_os("VICTORY_CNF_DROP_DXIL") {
+        // SAFETY: this runs before tracing or worker threads start.
+        unsafe { std::env::set_var("SUBSTIEN_DROP_DXIL", value) };
     }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -198,8 +216,47 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
+        Command::Warm { used, console, card_budget } => {
+            anyhow::ensure!(used, "select a warmup workload with --used");
+            warm(console, card_budget)
+        }
         Command::WarmupCoverage { cache_dir } => warmup_coverage(cache_dir),
     }
+}
+
+#[test]
+fn warm_cli_requires_the_previous_use_workload() {
+    assert!(Cli::try_parse_from(["larp", "warm"]).is_err());
+    let cli = Cli::try_parse_from(["larp", "warm", "--used", "--console", "series-s", "--card-budget", "4096"]).unwrap();
+    assert!(matches!(cli.command, Command::Warm { used: true, console: Console::SeriesS, card_budget: Some(4096) }));
+}
+
+fn warm(console: Console, card_budget: Option<u64>) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    larp_core::ensure_outside_repo(&cfg.cache_dir.join("pipelines"))?;
+    larp_core::ensure_outside_repo(&cfg.cache_dir.join("shaders"))?;
+    larp_hle::console::set(match console {
+        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        Console::SeriesS => larp_hle::console::Console::SeriesS,
+    });
+    let budget = card_budget.map(|mb| mb.checked_mul(1 << 20)
+        .context("card budget in MiB is too large")).transpose()?;
+    larp_hle::cardmem::ask(budget);
+    let report = larp_hle::modules::d3d12x::warm_used(&cfg.cache_dir)?;
+    let status = if report.requested == 0 {
+        "empty"
+    } else if report.ready == report.requested && report.blobs_unavailable == 0 && report.write_failed == 0 {
+        "complete"
+    } else {
+        "partial"
+    };
+    println!(
+        "warm status={status} requested={} attempted={} ready={} failed={} unavailable={} blob_hits={} compiled={} saved={} blobs_unavailable={} write_failed={}",
+        report.requested, report.attempted, report.ready, report.attempted - report.ready,
+        report.requested - report.attempted, report.blob_hits, report.compiled, report.saved,
+        report.blobs_unavailable, report.write_failed,
+    );
+    Ok(())
 }
 
 fn warmup_coverage(cache_dir: Option<PathBuf>) -> Result<()> {

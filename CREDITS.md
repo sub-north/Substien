@@ -31,6 +31,12 @@ This update adds rendering and diagnostic source. The preview still disables tit
 - DirectStorage recovery adapts the approach in [XSEmu PR #644](https://github.com/zortos293/XSEmu/pull/644), merge `5a2e666ee58983a4bcea46a654d42048c28b5b8b`, to CNF's existing staging and completion order.
 - The shader compiler job cap adapts [Community Larp PR #531](https://github.com/gamingwithhomie/larp/pull/531), merge `f41cf45142dbf573242adbcd023cf907bc5c90fe`, with one worker by default.
 
+## Build 9 source provenance
+
+- Community Larp contributed [stencil copy footprint reuse](https://github.com/gamingwithhomie/larp/pull/1188), [whole-mip layout borrowing by vanya890](https://github.com/gamingwithhomie/larp/pull/1096), and the [graphics pipeline retention](https://github.com/gamingwithhomie/larp/commit/0ef11a7f9bc6d7fec6b21563cac09da3394b3fbc) approach.
+- XSEmu contributed the approaches adapted for [idle shader-bytecode release](https://github.com/zortos293/XSEmu/pull/647) and [bounded waits for presented-plane pipelines](https://github.com/zortos293/XSEmu/commit/8fa846a4208e66360265f2ae56ded3f7a21d5165).
+- The opt-in deadline for texture-worker preparation draws on the VIctory AMD texture-upload budget, upstream revision `ccd3de1eb7a6ea28693398cebfef037b5f462aec`.
+
 ## Bundled third-party material
 
 - **AMD D3D12 Memory Allocator** retains its [MIT licence](crates/larp-gpu/d3d12ma/LICENSE.txt) and [upstream notices](crates/larp-gpu/d3d12ma/NOTICES.txt), which include Microsoft and AMD attribution.
