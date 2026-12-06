@@ -447,12 +447,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    let programs = super::native_programs_for_translation(&c).unwrap_or_default();
+    rules_for_parsed(&c, &programs)
+}
+
+/// The same digest for a container and its already-read native programs.
+pub fn rules_for_parsed(c: &Container, programs: &[crate::NativeProgram]) -> [u8; 32] {
+    let h = hash(c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
+    let program = super::translation_program(programs);
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
@@ -465,7 +471,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);

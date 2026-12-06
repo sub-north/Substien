@@ -21,8 +21,10 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -101,8 +103,33 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct Idle {
+    allocator: Arc<Pooled>,
+    since: Option<Instant>,
+}
+
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[VecDeque<Idle>; 2]> = Mutex::new([VecDeque::new(), VecDeque::new()]);
+
+const TRIM_POOL_LIMIT: usize = 256;
+
+fn trim_seconds(value: Option<&str>) -> Option<Duration> {
+    value?.trim().parse::<u64>().ok().filter(|&s| s > 0).map(Duration::from_secs)
+}
+
+fn trim_age() -> Option<Duration> {
+    static AGE: OnceLock<Option<Duration>> = OnceLock::new();
+    *AGE.get_or_init(|| trim_seconds(std::env::var("SUBSTIEN_ALLOCATOR_TRIM").ok().as_deref()))
+}
+
+/// These allocators are already free of every lease. Collect them before
+/// releasing COM objects so the pool lock never covers a driver release.
+fn trim(pool: &mut VecDeque<Idle>, now: Instant, age: Duration) -> Vec<Idle> {
+    let expired = pool.iter().take_while(|slot| {
+        slot.since.is_some_and(|since| now.saturating_duration_since(since) >= age)
+    }).count();
+    pool.drain(..expired.max(pool.len().saturating_sub(TRIM_POOL_LIMIT))).collect()
+}
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -114,7 +141,18 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = &mut free[kind];
+    let trimmed = if let Some(age) = trim_age() {
+        let now = Instant::now();
+        slots.push_back(Idle { allocator: pooled, since: Some(now) });
+        trim(slots, now, age)
+    } else {
+        slots.push_back(Idle { allocator: pooled, since: None });
+        Vec::new()
+    };
+    drop(free);
+    drop(trimmed);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -204,9 +242,15 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let (kept, trimmed) = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = &mut free[kind];
+        let trimmed = trim_age().map_or_else(Vec::new, |age| trim(slots, Instant::now(), age));
+        (slots.pop_back(), trimmed)
+    };
+    drop(trimmed);
     let pooled = match kept {
-        Some(p) => p,
+        Some(slot) => slot.allocator,
         None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
@@ -280,7 +324,15 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let (free, trimmed) = {
+        let mut pools = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = trim_age().map(|age| {
+            let now = Instant::now();
+            pools.each_mut().map(|pool| trim(pool, now, age))
+        });
+        (pools.iter().map(VecDeque::len).sum::<usize>(), trimmed)
+    };
+    drop(trimmed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
@@ -298,4 +350,18 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_seconds;
+    use std::time::Duration;
+
+    #[test]
+    fn allocator_trim_requires_positive_whole_seconds() {
+        assert_eq!(trim_seconds(Some(" 15 ")), Some(Duration::from_secs(15)));
+        for value in [None, Some(""), Some("0"), Some("-4"), Some("1.5")] {
+            assert_eq!(trim_seconds(value), None);
+        }
+    }
 }

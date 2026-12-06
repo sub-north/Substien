@@ -316,10 +316,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        super::used::note(&p.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -332,7 +334,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
+    if p.made.get().is_none() && promote_missed_draws() {
+        bump(p);
+    }
     p.made.get()?.as_ref()
+}
+
+/// Opt-in because changing compile order can move a stall to a later draw.
+fn promote_missed_draws() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIPELINE_PROMOTE_MISSES").is_some_and(|value| value == "1"))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -624,10 +635,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    queue.promote(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -797,7 +805,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    if p.warmed.load(Ordering::Relaxed) || super::used::previous().is_some_and(|keys| !keys.contains(&p.key)) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -846,7 +854,14 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let previously_used = super::used::previous();
         for listed in &list {
+            if let Some(keys) = previously_used {
+                let key = listed.key();
+                if !keys.contains(&key) && !keys.contains(&quad_key(&key)) {
+                    continue;
+                }
+            }
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -857,7 +872,7 @@ fn listed() {
                 continue;
             };
             let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let variant = previously_used.map_or_else(|| graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set())), |keys| keys.contains(&quad_key(&listed.key())));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
             queued += 1;
@@ -1105,6 +1120,18 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    fn promote(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+            return;
+        }
+        if let Some(position) = self.requested.iter().position(|item| Arc::ptr_eq(p, item))
+            && position != 0
+            && let Some(item) = self.requested.remove(position)
+        {
+            self.requested.push_front(item);
+        }
+    }
+
     fn pop(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -1251,4 +1278,25 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+#[test]
+fn missed_pipeline_moves_ahead_once_and_background_still_drains() {
+    let mut queue = Queue::new();
+    let first = Arc::new(Pending::new(Vec::new(), None));
+    let missed = Arc::new(Pending::new(Vec::new(), None));
+    let background = Arc::new(Pending::new(Vec::new(), None));
+
+    assert_eq!(queue.push(&background, QUEUED), Some(true));
+    assert_eq!(queue.push(&first, REQUESTED), Some(true));
+    assert_eq!(queue.push(&missed, QUEUED), Some(true));
+    assert_eq!(queue.push(&missed, REQUESTED), Some(false));
+    queue.promote(&missed);
+    queue.promote(&missed);
+    assert_eq!(queue.requested.len(), 2);
+    assert!(Arc::ptr_eq(&queue.pop().unwrap(), &missed));
+    queue.promote(&missed);
+    assert!(Arc::ptr_eq(&queue.pop().unwrap(), &first));
+    assert!(Arc::ptr_eq(&queue.pop().unwrap(), &background));
+    assert!(queue.pop().is_none());
 }

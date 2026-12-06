@@ -9,6 +9,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DisplayConfigGetDeviceInfo,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +25,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1398,6 +1403,73 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Native driver blob compatibility for the adapter selected by D3D12.
+pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // The LUID addresses this adapter in the current boot. Windows returns a
+    // device interface path, which identifies the instance across boots.
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: desc.AdapterLuid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header starts a writable packet of its declared size.
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    if status != 0 {
+        tracing::debug!(status, "host adapter: no display device interface path");
+        return None;
+    }
+    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
+    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .ok()? as u64;
+    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+}
+
+fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    for &unit in &name[..end] {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    assert_eq!(a.adapter, restarted.adapter);
+    assert_eq!(a.adapter, recased.adapter);
+    assert_ne!(a.adapter, other_adapter.adapter);
+    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1446,6 +1518,10 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        let native = !on_wine();
+        // PIX can also launch this process with the GPU capturer already loaded.
+        let pix = native
+            && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1492,6 +1568,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if native {
+            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -11592,6 +11671,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let site = std::panic::Location::caller();
         // A piece of a heap of ours (`crate::heaps`): a copy fills what is
         // read from it.
         if let Some(buffer) = crate::heaps::buffer(
@@ -11637,7 +11717,7 @@ impl Host {
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
+                crate::hostmem::committed_at(pool, &heap, b, site);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -11671,6 +11751,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -11729,7 +11810,7 @@ impl Host {
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
+                    crate::hostmem::committed_at(pool, &heap, b, site);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -12679,6 +12760,9 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     if result.0 == 0 {
         return;
     }
+    if result.is_err() && let Some(host) = host() {
+        host.early_device_removal("swap chain Present", &windows::core::Error::from_hresult(result));
+    }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
@@ -12840,6 +12924,7 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -12884,7 +12969,7 @@ impl Host {
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
+                    crate::hostmem::committed_at(pool, &heap, b, site);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -12900,18 +12985,21 @@ impl Host {
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
+    #[track_caller]
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access).
+    #[track_caller]
     pub(crate) fn card_mapped_buffer_as(
         &self,
         pool: Pool,
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        let site = std::panic::Location::caller();
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         let supported = *SUPPORTED.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -12954,7 +13042,7 @@ impl Host {
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
+                    crate::hostmem::committed_at(pool, &heap, b, site);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -12971,6 +13059,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        let site = std::panic::Location::caller();
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -13006,7 +13095,7 @@ impl Host {
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
+                crate::hostmem::committed_at(pool, &heap, b, site);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -13020,11 +13109,13 @@ impl Host {
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
     /// one ExecuteCommandLists scope.
+    #[track_caller]
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        let site = std::panic::Location::caller();
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -13058,7 +13149,7 @@ impl Host {
                     &mut buffer,
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::hostmem::committed_at(Pool::Copies, &heap, buffer, site);
                         note_buffer("unordered access", buffer, size);
                     }
                 })

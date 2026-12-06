@@ -123,7 +123,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
-pub use hostmem::title_wc_heap;
+pub use hostmem::{report_memory_sites, title_wc_heap};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -185,6 +185,9 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+/// Validated native output size for the opt-in ultrawide display and UI path.
+pub static NATIVE_ULTRAWIDE_UI: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

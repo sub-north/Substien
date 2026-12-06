@@ -407,20 +407,27 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
+    let host = crate::shader_cache::host_shader(container, &c, &programs, quad_masked)?;
     Ok(native_half(host, programs))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let all = [true; 3];
+    let [stores, stores_by_address, stores_images] = if programs.is_empty() {
+        all
+    } else {
+        programs.iter().fold([false; 3], |mut found, program| {
+            if found != all {
+                let stores = write_kinds(&program.code);
+                for (old, new) in found.iter_mut().zip(stores) {
+                    *old |= new;
+                }
+            }
+            found
+        })
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -463,67 +470,42 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Raw console writes to buffers, directly by address, and to images.
+/// Unknown code stays conservative, as indirect control and failed decodes
+/// can conceal writes. Scratch stores never reach the host's buffer copy.
+fn write_kinds(raw_code: &[u8]) -> [bool; 3] {
     use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    let Ok(code) = decode(raw_code) else { return [true; 3] };
+    let mut writes = [false; 3];
+    for instruction in code {
+        let name = instruction.name();
+        let store = |n: &str| n.contains("store") || n.contains("atomic");
+        match instruction.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                writes[0] |= name.is_none_or(|n| store(n) && !n.contains("scratch"));
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                let writes_memory = name.is_none_or(|n| store(n) && !n.contains("scratch"));
+                writes[0] |= writes_memory;
+                writes[1] |= writes_memory;
+            }
+            Encoding::Sop1 => {
+                let indirect = name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                writes[0] |= indirect;
+                writes[1] |= indirect;
+            }
+            Encoding::Mimg => writes[2] |= name.is_none_or(store),
+            _ => {}
         }
-    })
+    }
+    writes
+}
+
+#[test]
+fn raw_write_kinds_stay_conservative_on_bad_shader_code() {
+    assert_eq!(write_kinds(&[0]), [true; 3]);
+    assert_eq!(write_kinds(&[]), [true; 3]);
+    assert_eq!(write_kinds(&0xbf81_0000_u32.to_le_bytes()), [false; 3]); // s_endpgm
 }
 
 #[repr(C)]
@@ -908,9 +890,11 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+mod used;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -936,6 +920,8 @@ pub fn stacks_at_stall(dump: fn()) {
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
+
+pub use created::{WarmupCatalogue, WarmupCoverage, inspect_warmup};
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).

@@ -98,13 +98,17 @@
 
 mod alike;
 mod bitcode;
+#[cfg(test)]
+mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, rules_for_parsed};
 pub mod sites;
 mod container;
 mod counted;
 #[cfg(feature = "host")]
 pub mod host;
+#[cfg(test)]
+mod interp_tests;
 mod lower;
 mod made;
 mod own_bits;
@@ -326,17 +330,42 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
+    let programs = native_programs_for_translation(&c)?;
+    translate_parsed(&c, &programs, false)
+}
+
+/// Translates a container using its already-read native programs. Programs
+/// must be from this container's DXIL part, in the original order.
+pub fn translate_parsed(
+    c: &Container,
+    programs: &[NativeProgram],
+    quad_masked: bool,
+) -> Result<HostShader, ShaderError> {
+    if quad_masked {
+        lower::with_quad_mask(|| translate_native(c, programs))
+    } else {
+        translate_native(c, programs)
+    }
+}
+
+fn translate_native(c: &Container, programs: &[NativeProgram]) -> Result<HostShader, ShaderError> {
+    if c.part(FourCC::DXIL).is_none() {
+        return Err(ShaderError::Malformed("no DXIL part"));
+    }
+    let native = translation_program(programs).ok_or(ShaderError::Unsupported {
+        offset: 0,
+        what: "a container without a vertex, pixel, compute or mesh program",
+    })?;
+    let p = crate::spill::build(native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, &p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, &p)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -391,24 +420,50 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     })
 }
 
-/// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
-/// program.
+fn native_programs_for_translation(c: &Container) -> Result<Vec<NativeProgram>, ShaderError> {
+    let dxil = c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL part"))?;
+    crate::native_programs(dxil.data)
+}
+
+/// The first native program eligible for translation determines the stage.
+pub fn translation_stage(programs: &[NativeProgram]) -> Option<HwStage> {
+    translation_program(programs).map(|program| program.stage)
+}
+
+fn translation_program(programs: &[NativeProgram]) -> Option<&NativeProgram> {
+    programs.iter().find(|program| supported_stage(program.stage))
+}
+
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
-    let dxil = c
-        .part(FourCC::DXIL)
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    native_programs_for_translation(c)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+        .find(|program| supported_stage(program.stage))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+}
+
+fn supported_stage(stage: HwStage) -> bool {
+    matches!(stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+}
+
+/// The revision contributed by a stage-specific translation option.
+pub fn stage_option_revision(stage: Option<HwStage>) -> Option<&'static str> {
+    mesh_edge_flags_revision(stage, mesh_edge_flags())
+}
+
+fn mesh_edge_flags_revision(stage: Option<HwStage>, enabled: bool) -> Option<&'static str> {
+    (stage == Some(HwStage::Ms) && enabled).then_some("larp mesh corner edge flags 1")
+}
+
+#[test]
+fn edge_flags_only_change_mesh_translation_revisions() {
+    assert_eq!(mesh_edge_flags_revision(Some(HwStage::Ms), false), None);
+    assert!(mesh_edge_flags_revision(Some(HwStage::Ms), true).is_some());
+    for stage in [None, Some(HwStage::Vs), Some(HwStage::Ps), Some(HwStage::Cs)] {
+        assert_eq!(mesh_edge_flags_revision(stage, false), mesh_edge_flags_revision(stage, true));
+    }
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -417,7 +472,12 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted() && Container::parse(container).is_ok_and(|c| parsed_differs_by_diagnostics(&c))
+}
+
+/// Diagnostic cache variation for an already-parsed container.
+pub fn parsed_differs_by_diagnostics(container: &Container) -> bool {
+    sites::counted() && sites::has_bodies(by_hash::hash(container))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -867,12 +927,16 @@ fn widen(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if stage_option_revision(Some(HwStage::Ms)).is_some() {
         0x1FF
     } else {
         0x3FF
     }
+}
+
+fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1"))
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group

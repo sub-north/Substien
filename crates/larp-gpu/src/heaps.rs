@@ -268,6 +268,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 struct Piece {
     methods: &'static Methods,
     refs: AtomicU32,
+    site: crate::hostmem::Site,
     pool: crate::hostmem::Pool,
     kind: Kind,
     heap: usize,
@@ -315,7 +316,7 @@ impl Piece {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len, &piece.site);
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -375,6 +376,7 @@ pub(crate) fn buffer(
         heap: number,
         at,
         len,
+        site: crate::hostmem::piece(pool, kind.place(), len),
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
@@ -388,8 +390,7 @@ pub(crate) fn buffer(
         std::mem::forget(unknown);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
+    // A lost piece stays counted because it stays taken.
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
@@ -409,6 +410,7 @@ pub(crate) struct Tiles {
     len: u64,
     kind: Kind,
     pool: crate::hostmem::Pool,
+    site: crate::hostmem::Site,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -430,7 +432,7 @@ impl Tiles {
 
 impl Drop for Tiles {
     fn drop(&mut self) {
-        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
+        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len, &self.site);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
 }
@@ -438,13 +440,14 @@ impl Drop for Tiles {
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
+#[track_caller]
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    let site = crate::hostmem::piece(pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool, site })
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the

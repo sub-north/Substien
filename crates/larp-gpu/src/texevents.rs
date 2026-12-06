@@ -101,6 +101,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+mod stream_writes;
+pub use stream_writes::writing as streamed_destination_writing;
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -1152,6 +1155,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
         let bytes = &mut read[..size];
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
+        let streamed = stream_writes::reading(address as usize, runs);
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
@@ -1168,6 +1172,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
+        drop(streamed);
         (f(bytes), missing)
     })
 }

@@ -664,6 +664,17 @@ impl Xma {
         // The decoder writes the same words.
         let mut slot = lock(&self.voices[index as usize]);
         let size = context.field(0, 22, 5).max(1);
+        if blocks > 0
+            && context.field(0, 22, 5) != 0
+            && let Some(probe) = xma_audio_probe()
+            && slot.as_ref().is_some_and(|voice| !voice.ended)
+            && context.field(0, 20, 2) != 0
+        {
+            let read = context.field(9, 0, 5) % size;
+            let write = context.field(0, 27, 5) % size;
+            let writable = context.field(1, 31, 1) != 0;
+            probe.read(queued_blocks(size, read, write, writable), blocks);
+        }
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -921,6 +932,38 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// The read and write cursors coincide when the ring is either full or empty.
+fn queued_blocks(size: u32, read: u32, write: u32, writable: bool) -> u32 {
+    if read == write && !writable {
+        size
+    } else {
+        (write + size - read) % size
+    }
+}
+
+#[derive(Default)]
+struct XmaAudioProbe {
+    reads: std::sync::atomic::AtomicU64,
+    queued: std::sync::atomic::AtomicU64,
+    short_reads: std::sync::atomic::AtomicU64,
+}
+
+impl XmaAudioProbe {
+    fn read(&self, queued: u32, requested: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.queued.fetch_add(u64::from(queued), Relaxed);
+        self.short_reads.fetch_add(u64::from(requested > queued), Relaxed);
+        self.reads.fetch_add(1, Relaxed);
+    }
+}
+
+fn xma_audio_probe() -> Option<&'static XmaAudioProbe> {
+    static PROBE: OnceLock<Option<XmaAudioProbe>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        (std::env::var("LARP_XMA_AUDIO_STATS").as_deref() == Ok("1")).then(XmaAudioProbe::default)
+    }).as_ref()
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -948,12 +991,48 @@ fn wake_decoder() {
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
+                    let probe = xma_audio_probe();
+                    let mut report_at = Instant::now();
+                    let mut last = (0, 0, 0);
+                    let mut work_max_us = 0;
+                    let mut park_max_us = 0;
+                    let mut late_parks = 0;
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
+                        let pumping = probe.map(|_| Instant::now());
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                        let parking = probe.map(|_| Instant::now());
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        if let (Some(probe), Some(pumping), Some(parking)) = (probe, pumping, parking) {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            let park_us = parking.elapsed().as_micros();
+                            work_max_us = work_max_us.max((parking - pumping).as_micros());
+                            park_max_us = park_max_us.max(park_us);
+                            late_parks += u64::from(park_us >= 4_000);
+                            if report_at.elapsed().as_secs() >= 5 {
+                                let total = (probe.reads.load(Relaxed), probe.queued.load(Relaxed), probe.short_reads.load(Relaxed));
+                                let reads = total.0.saturating_sub(last.0);
+                                if reads != 0 {
+                                    let queued = total.1.saturating_sub(last.1) as f64 / reads as f64;
+                                    tracing::info!(
+                                        reads,
+                                        mean_queued_blocks = queued,
+                                        short_reads = total.2.saturating_sub(last.2),
+                                        late_parks,
+                                        work_max_us = work_max_us as u64,
+                                        park_max_us = park_max_us as u64,
+                                        "XMA decoder: ring and worker timing"
+                                    );
+                                }
+                                last = total;
+                                report_at = Instant::now();
+                                work_max_us = 0;
+                                park_max_us = 0;
+                                late_parks = 0;
+                            }
+                        }
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

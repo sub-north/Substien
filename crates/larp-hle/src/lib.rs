@@ -38,6 +38,7 @@ pub mod firstperson;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use larp_gpu::NATIVE_ULTRAWIDE_UI;
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
@@ -51,7 +52,7 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
-pub use larp_gpu::title_wc_heap;
+pub use larp_gpu::{report_memory_sites, title_wc_heap};
 pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;

@@ -2223,7 +2223,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_resource, from_span, from_lease) = (from.resource.clone(), from.span.clone(), from.lease.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2272,6 +2272,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         l.keep(&from_resource);
+        // A prebuilt BLAS owns a range in a slab. Holding the slab buffer
+        // keeps it alive; the lease also keeps its bytes reserved for the copy.
+        if let Some(lease) = from_lease {
+            l.hold(Box::new(lease));
+        }
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
@@ -3466,17 +3471,70 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let given = range_at(job.dest).map_or(0, |r| r.1);
     let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
     let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
-    match &made {
-        Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
-                POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            map().as_mut().and_then(|m| gone(m, job.dest));
-        }
+    let (array, moved) = publish_instance_array(&mut arrays(), job.dest, len, made.as_ref());
+    if moved {
+        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
     }
-    made
+    if array.is_none() {
+        map().as_mut().and_then(|m| gone(m, job.dest));
+    }
+    array
+}
+
+fn publish_instance_array(
+    arrays: &mut BTreeMap<u64, Arc<Range>>,
+    dest: u64,
+    len: u64,
+    candidate: Option<&Arc<Range>>,
+) -> (Option<Arc<Range>>, bool) {
+    // Another worker can publish an array while allocation is in progress.
+    // Keep its address when it fits, since a recorded list may bind it.
+    if let Some(current) = arrays.get(&dest).filter(|r| r.len >= len) {
+        return (Some(current.clone()), false);
+    }
+    let moved = candidate.is_some_and(|r| arrays.insert(dest, r.clone()).is_some());
+    (candidate.cloned(), moved)
+}
+
+#[cfg(test)]
+mod instance_array_tests {
+    use super::*;
+
+    fn range(at: u64, len: u64) -> Arc<Range> {
+        Arc::new(Range { at, len, triangles: 0, array: true, span: None })
+    }
+
+    #[test]
+    fn concurrent_first_tlas_builds_publish_one_instance_array() {
+        let arrays = Mutex::new(BTreeMap::new());
+        let allocated = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let build = |at| {
+                let candidate = range(at, 256);
+                allocated.wait();
+                publish_instance_array(&mut arrays.lock().unwrap(), 0x1000, 128, Some(&candidate))
+            };
+            let first = scope.spawn(move || build(256));
+            let other = scope.spawn(move || build(512));
+            let (first, first_moved) = first.join().unwrap();
+            let (other, other_moved) = other.join().unwrap();
+            assert!(Arc::ptr_eq(&first.unwrap(), &other.unwrap()));
+            assert!(!first_moved && !other_moved);
+        });
+    }
+
+    #[test]
+    fn competing_build_reuses_published_array_even_after_allocation_failure() {
+        let small = range(0, 64);
+        let large = range(256, 256);
+        let mut arrays = BTreeMap::from([(0x1000, small)]);
+        let (published, moved) = publish_instance_array(&mut arrays, 0x1000, 128, Some(&large));
+        assert!(moved);
+        assert!(Arc::ptr_eq(&large, &published.unwrap()));
+        let (published, moved) = publish_instance_array(&mut arrays, 0x1000, 128, None);
+        assert!(!moved);
+        assert!(Arc::ptr_eq(&large, &published.unwrap()));
+    }
 }
 
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):

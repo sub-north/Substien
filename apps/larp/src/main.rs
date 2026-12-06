@@ -12,7 +12,7 @@ mod translate;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -120,6 +120,12 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Inspect recorded pipeline warmup inputs without starting the GPU.
+    WarmupCoverage {
+        /// LARP cache root containing the pipelines directory.
+        #[arg(long, value_name = "DIR")]
+        cache_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -192,7 +198,40 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
+        Command::WarmupCoverage { cache_dir } => warmup_coverage(cache_dir),
     }
+}
+
+fn warmup_coverage(cache_dir: Option<PathBuf>) -> Result<()> {
+    use larp_hle::modules::d3d12x::{WarmupCatalogue, inspect_warmup};
+
+    fn catalogue(state: &WarmupCatalogue) -> String {
+        match state {
+            WarmupCatalogue::Missing => "missing".to_owned(),
+            WarmupCatalogue::Empty => "empty".to_owned(),
+            WarmupCatalogue::Unrecognized => "unrecognized or incomplete header".to_owned(),
+            WarmupCatalogue::Read { trailing_bytes: 0 } => "read".to_owned(),
+            WarmupCatalogue::Read { trailing_bytes } => format!("read ({trailing_bytes} unread tail bytes)"),
+        }
+    }
+
+    let cache_dir = match cache_dir {
+        Some(dir) => dir,
+        None => larp_core::Config::load()?.cache_dir,
+    };
+    let dir = cache_dir.join("pipelines");
+    let coverage = inspect_warmup(&dir).with_context(|| format!("reading pipeline catalogues in {}", dir.display()))?;
+    println!("Pipeline cache: {}", dir.display());
+    println!("Recipe catalogue: {}", catalogue(&coverage.recipes));
+    println!("Shader catalogue: {}", catalogue(&coverage.shaders));
+    let recipes = coverage.available + coverage.missing_shaders + coverage.no_shader_keys;
+    println!("Recipe records: {recipes}");
+    println!("Recipe records with all shader keys present: {}", coverage.available);
+    println!("Recipe records missing shader keys: {}", coverage.missing_shaders);
+    println!("Recipe records without shader references: {}", coverage.no_shader_keys);
+    println!("Stored shader keys: {}", coverage.stored_shader_keys);
+    println!("Warmup attempts, ready pipelines and refusals: unknown from these catalogues");
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

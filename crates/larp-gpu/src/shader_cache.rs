@@ -91,39 +91,34 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
-}
-
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
-}
-
-fn translation(
+/// The translation of a console shader container or its quad mask variant,
+/// from the cache when possible. On a miss use the caller's parsed programs.
+pub(crate) fn host_shader(
     container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    parsed: &larp_shader::Container<'_>,
+    programs: &[larp_shader::NativeProgram],
+    quad_masked: bool,
 ) -> Result<HostShader, String> {
+    let id = if quad_masked { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let stage = larp_shader::emit::translation_stage(programs);
+    let translate = |_: &[u8]| larp_shader::emit::translate_parsed(parsed, programs, quad_masked).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            &stage_build(build(), stage),
             larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            larp_shader::emit::parsed_differs_by_diagnostics(parsed),
+            &larp_shader::emit::rules_for_parsed(parsed, programs),
             container,
             translate,
         ),
         None => translate(container),
     }
+}
+
+fn stage_build(build: &[u8; 32], stage: Option<HwStage>) -> [u8; 32] {
+    larp_shader::emit::stage_option_revision(stage).map_or(*build, |revision| blake3::derive_key(revision, build))
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,

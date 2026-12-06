@@ -116,6 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
+    borrow_host: bool,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -187,8 +188,24 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list for a recording call, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: one thread records a title list at a time and submission
+    // starts after recording and Close.
+    let list = this.cast_mut().cast::<List>();
+    unsafe {
+        if (*list).borrow_host && (*list).host.is_none() {
+            ensure_host(&mut *list);
+        }
+        (*list).host.as_ref()
+    }
+}
+
+/// Looks at a list without beginning a recording.
+pub(crate) fn held_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -227,8 +244,8 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table.
+    let host = host_list(this)?;
     let list = unsafe { &*this.cast::<List>() };
-    let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -320,6 +337,37 @@ fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 
+fn lazy_host_lists() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SUBSTIEN_LAZY_HOST_LISTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn ensure_host(list: &mut List) {
+    if list.borrow_host && list.host.is_none() {
+        let Some(host) = fresh_list() else {
+            crate::host::fail(format_args!("no host command list for the next recording"));
+        };
+        crate::cardzones::own(&host, crate::cardzones::START);
+        list.host = Some(host);
+    }
+}
+
+fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !list.borrow_host {
+        return spare_list().and_then(|fresh| list.host.replace(fresh));
+    }
+    if let Some(host) = list.host.take() {
+        return Some(host);
+    }
+    // The submission path still records the original pipeline waits when
+    // the title resubmits a setup list without resetting it.
+    if list.taken.load(Relaxed) && list.syncs.load(Relaxed) > 0 {
+        return spare_list();
+    }
+    None
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are given back
@@ -392,6 +440,7 @@ fn cut(this: This, wait: ValueWait) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    ensure_host(list);
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -588,13 +637,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = detach_host(list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -683,13 +729,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = detach_host(list) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -784,6 +827,8 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
+    let host = crate::host::host();
+    let borrow_host = host.is_some() && crate::host::late() && lazy_host_lists();
     let list = Box::new(List {
         object: if crate::device::newer() {
             Object::new(&NEWER_LIST_FUNCTIONS)
@@ -798,13 +843,14 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: host.filter(|_| !borrow_host).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
             }
         }),
+        borrow_host,
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -843,7 +889,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    if let Some(host) = held_host_list(this) {
         host.close();
     }
     S_OK
@@ -869,6 +915,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        if list.borrow_host && list.host.is_none() {
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+            return S_OK;
+        }
     }
     with_state(this, |host, state| {
         host.reset();
@@ -1905,7 +1955,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     #[cfg(feature = "diagnostics")]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = held_host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
     }
     let _ = (this, flags, control);

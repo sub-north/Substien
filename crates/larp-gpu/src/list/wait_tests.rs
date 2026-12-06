@@ -84,7 +84,10 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         });
     }
     crate::object::add_ref(result);
-    assert!(super::host_list(result).is_some());
+    // First-command waits exercise borrowing, while diagnostic inspection
+    // leaves an idle guest list untouched.
+    let borrowed = late() && super::lazy_host_lists();
+    assert_eq!(super::held_host_list(result).is_none(), borrowed);
     GuestObject(result)
 }
 

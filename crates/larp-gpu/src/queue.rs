@@ -241,7 +241,7 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
             .iter()
-            .map(|&l| match crate::list::host_list(l) {
+            .map(|&l| match crate::list::held_host_list(l) {
                 Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
                 None => format!("title {l:?}"),
             })
@@ -654,7 +654,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             // The lists as the frame's other lines name them (their host sides).
             let named: Vec<String> = lists
                 .iter()
-                .map(|&l| match crate::list::host_list(l) {
+                .map(|&l| match crate::list::held_host_list(l) {
                     Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
                     None => format!("title {l:?}"),
                 })

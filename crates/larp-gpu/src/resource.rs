@@ -2372,6 +2372,30 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER && !matches!(r.backing, Backing::Handle(_))).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The default SRV dimension and PC format of a registered texture.
+pub(crate) fn texture_srv_defaults(this: This) -> Option<(u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let live = textures();
+    if !live.contains(&(this as usize)) {
+        return None;
+    }
+    let d = resource(this).desc;
+    let array = d.depth_or_array_size > 1;
+    let dimension = match (d.dimension, d.sample_count > 1, array) {
+        (2, _, false) => 2, // 1D
+        (2, _, true) => 3,  // 1D array
+        (3, false, false) => 4, // 2D
+        (3, false, true) => 5,  // 2D array
+        (3, true, false) => 6,  // 2D MS
+        (3, true, true) => 7,   // 2D MS array
+        (TEXTURE_3D, _, _) => 8,
+        _ => return None,
+    };
+    Some((dimension, pc_format(d.format)))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

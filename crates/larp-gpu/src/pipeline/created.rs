@@ -386,13 +386,16 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 /// Hash the saved containers in place in the read buffer. Only complete
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
-    let mut shaders = HashSet::new();
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
         Err(error) => return Err(error),
     };
-    let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+    read_shader_index(BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file))
+}
+
+fn read_shader_index(mut reader: impl BufRead) -> io::Result<(HashSet<String>, u64)> {
+    let mut shaders = HashSet::new();
     let mut tag = [0; SHADERS_TAG.len()];
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
         return Ok((shaders, 0));
@@ -612,6 +615,77 @@ pub(crate) fn list() -> Vec<Listed> {
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
 
+/// The readable portion of one warmup catalogue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WarmupCatalogue {
+    Missing,
+    Empty,
+    Unrecognized,
+    Read { trailing_bytes: u64 },
+}
+
+/// Coverage of stored recipe inputs. Host creation outcomes have a
+/// different key and are absent from these files.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WarmupCoverage {
+    pub recipes: WarmupCatalogue,
+    pub shaders: WarmupCatalogue,
+    pub available: usize,
+    pub missing_shaders: usize,
+    pub no_shader_keys: usize,
+    pub stored_shader_keys: usize,
+}
+
+fn inspect_catalogue<T: Default>(
+    path: &Path,
+    read: impl FnOnce(BufReader<io::Take<File>>) -> io::Result<(T, u64)>,
+) -> io::Result<(T, WarmupCatalogue)> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((T::default(), WarmupCatalogue::Missing));
+        }
+        Err(error) => return Err(error),
+    };
+    let bytes = file.metadata()?.len();
+    let (data, whole) = read(BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file.take(bytes)))?;
+    let state = match (bytes, whole) {
+        (0, 0) => WarmupCatalogue::Empty,
+        (_, 0) => WarmupCatalogue::Unrecognized,
+        _ => WarmupCatalogue::Read { trailing_bytes: bytes.saturating_sub(whole) },
+    };
+    Ok((data, state))
+}
+
+/// Read the pipeline and shader catalogues directly, without setting up
+/// the pipeline cache, starting its writer or querying the graphics host.
+pub fn inspect_warmup(dir: &Path) -> io::Result<WarmupCoverage> {
+    let (records, recipes) = inspect_catalogue(&dir.join(FILE), |mut reader| {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(parse(&bytes))
+    })?;
+    let (stored, shaders) = inspect_catalogue(&dir.join(SHADERS_FILE), read_shader_index)?;
+    let mut coverage = WarmupCoverage {
+        recipes,
+        shaders,
+        available: 0,
+        missing_shaders: 0,
+        no_shader_keys: 0,
+        stored_shader_keys: stored.len(),
+    };
+    for record in &records {
+        if record.shaders.is_empty() {
+            coverage.no_shader_keys += 1;
+        } else if record.shaders.iter().all(|(_, hash)| stored.contains(hash)) {
+            coverage.available += 1;
+        } else {
+            coverage.missing_shaders += 1;
+        }
+    }
+    Ok(coverage)
+}
+
 #[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;
@@ -623,6 +697,44 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_coverage_reads_complete_records_and_leaves_files_untouched() {
+        let dir = super::registration_tests::TestDir::new();
+        let empty = inspect_warmup(&dir.0).unwrap();
+        assert_eq!(empty.recipes, WarmupCatalogue::Missing);
+        assert_eq!(empty.shaders, WarmupCatalogue::Missing);
+
+        let container = b"stored shader";
+        let hash = blake3::hash(container);
+        let short = u64::from_str_radix(&hash.to_hex()[..16], 16).unwrap();
+        let recipe = |hash: u64| {
+            let mut record = Record::new(false);
+            record.shaders.push(5);
+            record.shaders.extend_from_slice(&hash.to_le_bytes());
+            record.count = 1;
+            record.body()
+        };
+        let mut recipes = Vec::new();
+        let bodies = [recipe(short), recipe(!short), Record::new(false).body()];
+        write_records(&mut recipes, 0, TAG, bodies.iter().map(Vec::as_slice)).unwrap();
+        recipes.extend_from_slice(&[9, 0, 0, 0, 1]);
+        std::fs::write(dir.0.join(FILE), &recipes).unwrap();
+
+        let mut shaders = Vec::new();
+        write_records(&mut shaders, 0, SHADERS_TAG, [container.as_slice()].into_iter()).unwrap();
+        shaders.extend_from_slice(&[2, 0]);
+        std::fs::write(dir.0.join(SHADERS_FILE), &shaders).unwrap();
+
+        let coverage = inspect_warmup(&dir.0).unwrap();
+        assert_eq!(coverage.recipes, WarmupCatalogue::Read { trailing_bytes: 5 });
+        assert_eq!(coverage.shaders, WarmupCatalogue::Read { trailing_bytes: 2 });
+        assert_eq!((coverage.available, coverage.missing_shaders, coverage.no_shader_keys), (1, 1, 1));
+        assert_eq!(coverage.stored_shader_keys, 1);
+        assert_eq!(inspect_warmup(&dir.0).unwrap(), coverage);
+        assert_eq!(std::fs::read(dir.0.join(FILE)).unwrap(), recipes);
+        assert_eq!(std::fs::read(dir.0.join(SHADERS_FILE)).unwrap(), shaders);
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {

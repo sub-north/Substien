@@ -1203,9 +1203,53 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
-/// The footprint of subresource `sub` of a texture of description `d`, its
-/// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+// Layout returned by D3D12: placed footprint, rows, unpadded bytes per
+// row, and total bytes. The offset here is independent of the upload.
+type Footprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+fn footprint_key(d: &D3D12_RESOURCE_DESC, sub: u32) -> [u64; 12] {
+    [
+        d.Dimension.0 as u64,
+        d.Alignment,
+        d.Width,
+        d.Height.into(),
+        d.DepthOrArraySize.into(),
+        d.MipLevels.into(),
+        d.Format.0 as u64,
+        d.SampleDesc.Count.into(),
+        d.SampleDesc.Quality.into(),
+        d.Layout.0 as u64,
+        d.Flags.0 as u64,
+        sub.into(),
+    ]
+}
+
+/// The footprint of a texture subresource at upload base zero. Texture
+/// memory and writes have no bearing on this device-independent layout.
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<Footprint> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("SUBSTIEN_FILL_LAYOUT_CACHE").is_ok_and(|v| v.trim() == "1")) {
+        return query_footprint(d, sub);
+    }
+    type Key = [u64; 12];
+    const MAX_FOOTPRINTS: usize = 4_096;
+    static CACHE: Mutex<(BTreeMap<Key, Footprint>, VecDeque<Key>)> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+    let key = footprint_key(d, sub);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (entries, order) = &mut *cache;
+    if let Some(&layout) = entries.get(&key) {
+        return Some(layout);
+    }
+    let layout = query_footprint(d, sub)?;
+    if entries.len() == MAX_FOOTPRINTS && let Some(old) = order.pop_front() {
+        entries.remove(&old);
+    }
+    entries.insert(key, layout);
+    order.push_back(key);
+    Some(layout)
+}
+
+fn query_footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<Footprint> {
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -1223,6 +1267,27 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
         );
     }
     (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn footprint_key_distinguishes_array_volume_format_and_subresource() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
+    let array = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 32,
+        DepthOrArraySize: 4,
+        MipLevels: 3,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..array };
+    let compressed = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_BC1_UNORM, ..array };
+    assert_eq!(footprint_key(&array, 0), footprint_key(&array, 0));
+    assert_ne!(footprint_key(&array, 0), footprint_key(&array, 1));
+    assert_ne!(footprint_key(&array, 0), footprint_key(&volume, 0));
+    assert_ne!(footprint_key(&array, 0), footprint_key(&compressed, 0));
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they

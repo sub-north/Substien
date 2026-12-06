@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
@@ -44,6 +45,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Occupancy of the recyclable dynamic slots, updated under the
+    /// corresponding resource slot mutex.
+    kept_dynamic: Option<Box<[std::sync::atomic::AtomicU64]>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -172,16 +176,44 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
-/// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
-/// device-removed reports: a shader indexing a heap past its end faults.
-static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
+/// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), keyed by
+/// the owning heap's COM pointer. GPU addresses can be reused.
+static GPU_RANGES: Mutex<std::collections::BTreeMap<usize, (u64, u64, u64, bool)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn sparse_retirement() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SUBSTIEN_SPARSE_DESCRIPTOR_RETIRE").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn word_mask(word: usize, from: usize, to: usize) -> u64 {
+    let start = word * 64;
+    let lo = from.saturating_sub(start);
+    let hi = (to - start).min(64);
+    (u64::MAX << lo) & (u64::MAX >> (64 - hi))
+}
+
+#[cfg(test)]
+#[test]
+fn retirement_masks_only_the_returned_slots() {
+    assert_eq!(word_mask(0, 0, 64), u64::MAX);
+    assert_eq!(word_mask(0, 62, 66), 3u64 << 62);
+    assert_eq!(word_mask(1, 62, 66), 3);
+    assert_eq!(word_mask(1, 65, 66), 2);
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.heap.as_raw() as usize));
+    }
+}
 
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
     let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let mut text = String::new();
-    for &(start, bytes, step, sampler) in ranges.iter() {
+    for &(start, bytes, step, sampler) in ranges.values() {
         let kind = if sampler { "sampler" } else { "view" };
         let place = if va < start {
             format!("{:#x} below", start - va)
@@ -403,12 +435,10 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            heap.as_raw() as usize,
+            (gpu, u64::from(size) * u64::from(step), u64::from(step), sampler),
+        );
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -456,6 +486,11 @@ impl HostHeap {
             heap_view: Default::default(),
             made: Mutex::new(vec![0; count as usize]),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_dynamic: sparse_retirement().then(|| {
+                (0..(dynamic as usize).div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            }),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1254,7 +1289,9 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        // Remove references before other lists can claim these slots.
+        let retired = self.kept_dynamic.as_ref().map(|bits| self.take_kept_dynamic(bits, at as usize, end));
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -1262,6 +1299,12 @@ impl HostHeap {
             slots.fill(false);
         }
         drop(guard);
+        if let Some(retired) = retired {
+            for old in retired {
+                crate::host::retire(old);
+            }
+            return;
+        }
         // A list's slots keep nothing (the list holds what they show): what
         // another user of the slots kept goes here, not when the slot is
         // next written.
@@ -1271,6 +1314,48 @@ impl HostHeap {
             let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(old) = old {
                 crate::host::retire(old);
+            }
+        }
+    }
+
+    fn take_kept_dynamic(
+        &self,
+        bits: &[std::sync::atomic::AtomicU64],
+        from: usize,
+        to: usize,
+    ) -> Vec<ID3D12Resource> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let mut retired = Vec::new();
+        if from >= to {
+            return retired;
+        }
+        for word in from / 64..=(to - 1) / 64 {
+            let mut remaining = bits[word].load(Acquire) & word_mask(word, from, to);
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let index = self.dynamic_base as usize + word * 64 + bit;
+                let mut slot = self.kept[index].lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(old) = slot.take() {
+                    retired.push(old);
+                }
+                bits[word].fetch_and(!(1 << bit), Release);
+            }
+        }
+        retired
+    }
+
+    fn note_kept_dynamic(&self, index: u32, present: bool) {
+        use std::sync::atomic::Ordering::Release;
+        if let Some(bits) = &self.kept_dynamic
+            && let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic)
+        {
+            let bit = 1u64 << (at % 64);
+            let word = &bits[(at / 64) as usize];
+            if present {
+                word.fetch_or(bit, Release);
+            } else {
+                word.fetch_and(!bit, Release);
             }
         }
     }
@@ -1350,7 +1435,10 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *slot, resource);
+            self.note_kept_dynamic(index, slot.is_some());
+            drop(slot);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1374,6 +1462,7 @@ impl HostHeap {
                 return;
             }
             let old = kept.replace(resource.clone());
+            self.note_kept_dynamic(index, true);
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
@@ -2869,7 +2958,13 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
-        return !typeless && stores(own, unordered);
+        if typeless || !stores(own, unordered) {
+            return false;
+        }
+        if !unordered && let Some(format) = format {
+            *format = d.Format;
+        }
+        return true;
     }
     if view != own && casts.contains(&view) {
         return stores(view, unordered);
@@ -3072,6 +3167,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                if let Some(d) = desc.as_mut()
+                    && d.Format == DXGI_FORMAT_UNKNOWN
+                    && let Some((_, format)) = crate::resource::texture_srv_defaults(resource)
+                {
+                    d.Format = DXGI_FORMAT(format as i32);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
@@ -3293,9 +3394,12 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let words: Option<[u32; 10]> = desc[..10].try_into().ok();
-    // The view's format, or the description's if it names none.
+    // Resolve from the placed description, even when the cast picks a
+    // different texture object whose own default format would differ.
     let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+    let mut words: [u32; 10] = desc[..10].try_into().ok()?;
+    words[0] = format;
+    let words = Some(words);
     match crate::resource::cast_at(address, resource, format) {
         Some(Ok((written, copy))) => {
             if making {
@@ -3485,9 +3589,20 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
-        View::Placed(false, _, desc) => {
-            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+        View::Shader(r, desc) => {
+            let defaults = if desc.is_none_or(|d| d[0] == 0) {
+                crate::resource::texture_srv_defaults(*r as crate::object::This)
+            } else {
+                None
+            };
+            if let Some((dimension, format)) = resolved_texture_srv(desc.as_ref(), defaults) {
+                return null_like(dimension, format, at);
+            }
+            return null_view(at);
+        }
+        View::Placed(false, resource, desc) => {
+            let format = if desc[0] != 0 { desc[0] } else { resource[8] };
+            return null_like(desc[1], format, at);
         }
         View::Constant(..) => {
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
@@ -3504,7 +3619,15 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             ..Default::default()
         }
     } else {
-        null_uav_desc(dimension)
+        let format = match view {
+            View::Unordered(resource, _, desc) => desc
+                .map(|words| words[0])
+                .filter(|&format| format != 0)
+                .or_else(|| crate::resource::texture_srv_defaults(*resource as crate::object::This).map(|(_, format)| format)),
+            View::Placed(true, resource, desc) => Some(if desc[0] == 0 { resource[8] } else { desc[0] }),
+            _ => None,
+        };
+        null_uav_desc(dimension, format)
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -3522,9 +3645,19 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
 /// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    // The translated float and normalized texture handles need a float
+    // channel class even for a null descriptor. Keep the unsigned fallback
+    // for integer and unrecognized formats. A resource's actual format can
+    // be typeless or unsupported for unordered access.
+    let format = match format.map(crate::resource::pc_format) {
+        Some(3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47
+            | 50 | 52 | 57 | 59 | 62 | 64) => DXGI_FORMAT_R32_UINT,
+        Some(1..=65 | 67 | 85..=93 | 115..=117) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    };
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -3582,26 +3715,48 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
-/// A texture view that reads zeros with the dimension (and mip and array
-/// counts) of the title's description `words`; 2D if it names none.
-fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
-    if !TEXTURES.contains(&words[1]) {
-        return null_view(at);
+/// The actual texture view kind, with inherited defaults for object SRVs.
+fn resolved_texture_srv(desc: Option<&[u32; 10]>, defaults: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match desc {
+        None => defaults,
+        Some(words) if (2..=10).contains(&words[1]) => {
+            let format = if words[0] != 0 { words[0] } else { defaults.map_or(0, |(_, f)| f) };
+            Some((words[1], format))
+        }
+        _ => None,
     }
-    let Some(host) = host() else { return };
+}
+
+fn null_texture_srv_desc(dimension: u32, format: u32) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    if !(2..=10).contains(&dimension) {
+        return None;
+    }
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
-    w[1] = words[1];
-    match words[1] {
+    w[1] = dimension;
+    match dimension {
         6 => {}
         7 => w[5] = 1,
         3 | 5 | 10 => (w[5], w[7]) = (1, 1),
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = if matches!(format, 29 | 72 | 75 | 78 | 91 | 93 | 99) {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    } else {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    };
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    Some(desc)
+}
+
+/// A texture view that reads zeros with the title view's dimension and
+/// linear or sRGB format class.
+fn null_like(dimension: u32, format: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(desc) = null_texture_srv_desc(dimension, format) else {
+        return null_view(at);
+    };
+    let Some(host) = host() else { return };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
@@ -3633,4 +3788,54 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+#[cfg(test)]
+mod srv_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn object_srv_defaults_fill_only_omitted_fields() {
+        let defaults = Some((5, 99)); // a BC7 sRGB texture array
+        assert_eq!(resolved_texture_srv(None, defaults), Some((5, 99)));
+        let mut words = [0; 10];
+        words[1] = 4;
+        assert_eq!(resolved_texture_srv(Some(&words), defaults), Some((4, 99)));
+        words[0] = 98; // explicit BC7 linear
+        assert_eq!(resolved_texture_srv(Some(&words), defaults), Some((4, 98)));
+        words[0] = 83; // BC5, incompatible with the BC7 resource
+        let (_, explicit) = resolved_texture_srv(Some(&words), defaults).unwrap();
+        assert_ne!(crate::resource::family(explicit), crate::resource::family(99));
+        words[1] = 1; // buffer
+        assert_eq!(resolved_texture_srv(Some(&words), defaults), None);
+    }
+
+    #[test]
+    fn null_texture_uav_retains_dimensions_and_shader_channel_class() {
+        let float_3d = null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32), Some(41));
+        assert_eq!(float_3d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        assert_eq!(float_3d.Format, DXGI_FORMAT_R32_FLOAT);
+
+        let array = D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+        for format in [28, 31, 29, 39, 45] { // UNORM, SNORM, sRGB, typeless, depth
+            let desc = null_uav_desc(Some(array), Some(format));
+            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+            assert_eq!(desc.Format, DXGI_FORMAT_R32_FLOAT);
+        }
+        for format in [30, 32, 22, 98, 0] { // UINT, SINT, stencil, BC7, unknown
+            assert_eq!(null_uav_desc(None, Some(format)).Format, DXGI_FORMAT_R32_UINT);
+        }
+        let unspecified = null_uav_desc(None, None);
+        assert_eq!(unspecified.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(unspecified.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    #[test]
+    fn null_texture_srv_preserves_dimensions_and_srgb_class() {
+        let desc = null_texture_srv_desc(5, 99).unwrap();
+        assert_eq!(desc.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        assert_eq!(null_texture_srv_desc(4, 98).unwrap().Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(null_texture_srv_desc(8, 29).unwrap().ViewDimension, D3D12_SRV_DIMENSION_TEXTURE3D);
+        assert!(null_texture_srv_desc(1, 0).is_none());
+    }
 }

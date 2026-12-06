@@ -44,6 +44,7 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
+use std::panic::Location;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -51,8 +52,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+mod sites;
+pub(crate) use sites::Site;
+
 /// What memory is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub(crate) enum Pool {
     /// The textures the title places in its memory and streams: pieces of
@@ -139,7 +143,7 @@ impl Pool {
 }
 
 /// Where memory lies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub(crate) enum Place {
     /// The card's own memory.
@@ -177,7 +181,19 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
+#[track_caller]
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    committed_at(pool, heap, resource, Location::caller());
+}
+
+/// The explicit site lets an allocation helper preserve its caller through
+/// the closures used to check resource creation and mapping results.
+pub(crate) fn committed_at(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+    at: &'static Location<'static>,
+) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -187,15 +203,16 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), bytes, at);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
+#[track_caller]
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, Location::caller());
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -211,20 +228,24 @@ pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
-pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
+#[track_caller]
+pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) -> Site {
     add(pool, place, bytes);
     IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    Site::charge(Location::caller(), pool, place, bytes)
 }
 
 /// A piece [`piece`] counted was given back.
-pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
+pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64, site: &Site) {
     sub(pool as usize, place as usize, bytes);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    site.release(bytes);
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, at: &'static Location<'static>) {
+    let site = Site::charge(at, pool, place, bytes);
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, site }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -247,6 +268,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
 struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
+    site: Site,
     pool: Pool,
     place: Place,
     bytes: u64,
@@ -293,6 +315,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            tag.site.release(tag.bytes);
         }
         left
     }
@@ -379,6 +402,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    sites::periodic();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -391,6 +415,11 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// Log the live charges at a normal title exit or a launcher relaunch.
+pub fn report_memory_sites() {
+    sites::report("exit");
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

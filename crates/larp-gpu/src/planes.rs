@@ -246,14 +246,23 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[D3D12_VIEWPORT {
+        let mut viewport = D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        }]);
+        };
+        if blend && crate::NATIVE_ULTRAWIDE_UI.get() == Some(&(size[0], size[1])) {
+            let source = plane.GetDesc();
+            if source.Height != 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                let authored_width = (viewport.Height * 16.0 / 9.0).min(viewport.Width);
+                viewport.TopLeftX = (viewport.Width - authored_width) * 0.5;
+                viewport.Width = authored_width;
+            }
+        }
+        list.RSSetViewports(&[viewport]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
