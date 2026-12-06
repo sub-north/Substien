@@ -1,29 +1,20 @@
 # Substien
 
-Substien is a Windows x64 compatibility layer based on CNF-Larp and VIctory. This source release includes changes to pipeline warmup, texture streaming, Direct3D 12 synchronization, audio, and shutdown. See [credits and provenance](CREDITS.md).
+Substien is a Windows x64 compatibility layer based on CNF-Larp and VIctory. It brings together fixes for shader warm-up, texture streaming, Direct3D 12 synchronization, audio, and shutdown.
 
-The build produces `larp.exe`. Substien can be used independently of Sub Launch.
+This source preview builds a standalone `larp.exe` for inspecting and translating supported title files. Game execution is disabled in this preview.
 
 ## Build
 
-Use Windows 10 or 11, the Rust toolchain pinned in this repository, and the Visual Studio C++ build tools with a Windows SDK. From the repository root, run:
+On Windows 10 or 11, install Rust and the Visual Studio C++ Build Tools with a Windows SDK. The repository pins the Rust toolchain.
 
 ```powershell
 cargo build --locked --release -p larp
-.	arget
-eleaselarp.exe run --help
+.\target\release\larp.exe run --help
 ```
 
-The preview supports inspection and translation using files you are entitled to use. Title execution is unavailable because game-derived runtime adaptations were removed. The decoder still supports a user-supplied local BCPack table for code paths that need it.
+The build works without a BCPack table. If a decoder needs it, set `LARP_BCPACK_TABLES` to the path of your local table.
 
-```powershell
-$env:LARP_BCPACK_TABLES = 'D:local-datacpack-tables.bin'
-.	arget
-eleaselarp.exe run 'D:your-titlegame_scarlett_master.exe' --console series-x
-```
+## Licence and credits
 
-This repository distributes source only. Game files, title-derived replacement shaders and runtime routines, recorded pipeline catalogues, compiled caches, and the BCPack table stay local. The public source therefore differs from the private playtest configuration. The runner builds without those inputs, and the preview does not launch the game.
-
-## Licence
-
-[GPL-3.0-or-later](LICENSE). Bundled third-party files retain their own copyright notices and licence terms. See [CREDITS.md](CREDITS.md) for details.
+Substien is licensed under [GPL-3.0-or-later](LICENSE). See [credits and notices](CREDITS.md) for upstream authorship and third-party terms.
