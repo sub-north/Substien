@@ -26,6 +26,11 @@ The Build 6 source update includes [first-person settings by SheppardX](https://
 - Further adaptations reference [ReVIctory streamed writes](https://github.com/ReTerryDavis/ReVIctory/commit/985d218aefff00dcafc3327a280ad5cad5a252fc), [Xiaohu shader decode reuse](https://github.com/larpxiaohu/victory-xiaohu/commit/90be0bc3028df8e27e4e59202d188d03d22b34a3), [VIctory-MA texture SRVs](https://github.com/MahanYTT/VIctory-MA/commit/47b2474ed479695414304115da6f8a8a7574883b), and hingeowl's Darner [TLAS #279](https://git.gtahub.st/TrustNo1/Darner/pulls/279) and [BLAS #268](https://git.gtahub.st/TrustNo1/Darner/pulls/268) lifetime work.
 
 This update adds rendering and diagnostic source. The preview still disables title execution.
+## Build 8 source provenance
+
+- DirectStorage recovery adapts the approach in [XSEmu PR #644](https://github.com/zortos293/XSEmu/pull/644), merge `5a2e666ee58983a4bcea46a654d42048c28b5b8b`, to CNF's existing staging and completion order.
+- The shader compiler job cap adapts [Community Larp PR #531](https://github.com/gamingwithhomie/larp/pull/531), merge `f41cf45142dbf573242adbcd023cf907bc5c90fe`, with one worker by default.
+
 ## Bundled third-party material
 
 - **AMD D3D12 Memory Allocator** retains its [MIT licence](crates/larp-gpu/d3d12ma/LICENSE.txt) and [upstream notices](crates/larp-gpu/d3d12ma/NOTICES.txt), which include Microsoft and AMD attribution.

@@ -4,6 +4,11 @@ Substien is a Windows x64 compatibility layer based on CNF-Larp and VIctory. It 
 
 This source preview builds a standalone `larp.exe` for inspecting and translating supported title files. Game execution is disabled in this preview.
 
+## Build 8 source update
+
+- DirectStorage retries selected temporary file-read errors with bounded backoff. Requests keep their original order and complete once.
+- Set `LARP_DXC_JOBS` to raise the parallel replacement-shader compiler limit when building a tree with replacement shader sources. The default is one worker, and large shaders still compile one at a time.
+
 ## Build
 
 On Windows 10 or 11, install Rust and the Visual Studio C++ Build Tools with a Windows SDK. The repository pins the Rust toolchain.

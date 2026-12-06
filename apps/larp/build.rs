@@ -111,6 +111,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -119,7 +120,7 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
+    let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -148,8 +149,54 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        jobs.push((path.as_path(), to, profile));
+    }
+    if !jobs.is_empty() {
+        let compiler = dxc();
+        let limit = std::env::var("LARP_DXC_JOBS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        let cargo_jobs = std::env::var("NUM_JOBS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let workers = limit.min(cargo_jobs).min(jobs.len());
+        if workers == 1 {
+            failed.extend(
+                jobs.iter()
+                    .filter_map(|(from, to, profile)| compile(&compiler, from, to, profile).err()),
+            );
+        } else {
+            // Keep large shaders out of the parallel pass to bound peak DXC memory.
+            const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+            let (heavy, ordinary): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(from, _, _)| {
+                std::fs::metadata(from).map_or(true, |m| m.len() > HEAVY_SHADER_BYTES)
+            });
+            failed.extend(
+                heavy
+                    .iter()
+                    .filter_map(|(from, to, profile)| compile(&compiler, from, to, profile).err()),
+            );
+            std::thread::scope(|scope| {
+                let compiler = &compiler;
+                let mut threads = Vec::new();
+                for chunk in ordinary.chunks(ordinary.len().div_ceil(workers).max(1)) {
+                    threads.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(|(from, to, profile)| {
+                                compile(compiler, from, to, profile).err()
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for thread in threads {
+                    failed.extend(thread.join().expect("replacement shader worker panicked"));
+                }
+            });
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
